@@ -302,3 +302,10 @@ test('non-Windows monitoring never spawns a helper and quick chat fits negative-
   const small = quickChatBounds({ x: 0, y: 0, width: 360, height: 500 }, { x: 0, y: 0, width: 300, height: 350 });
   assert.deepEqual(small, { x: 0, y: 0, width: 300, height: 350 });
 });
+
+test('the startup hint matches portable and installed builds', () => {
+  const app = { isPackaged: true, getLoginItemSettings: () => ({ openAtLogin: true, executableWillLaunchAtLogin: true }), setLoginItemSettings() {} };
+  assert.match(new StartupController(app, { platform: 'win32', isolated: false, portableExecutable: 'D:\\Pet.exe' }).status().message, /便携/);
+  const installed = new StartupController(app, { platform: 'win32', isolated: false, portableExecutable: '', executable: 'C:\\Pet\\AstrBot.exe' }).status().message;
+  assert.match(installed, /安装目录/); assert.doesNotMatch(installed, /便携/);
+});

@@ -24,6 +24,10 @@ let pendingSettingsBackup = false;
 let currentLayout = petLayout();
 let currentMotion = 'idle';
 const APP_ICON = path.join(__dirname, 'assets', 'icon.png');
+// Chat transcript shared by the control panel and quick chat and kept across
+// restarts. Only questions and chat replies are stored, never tokens.
+const CHAT_HISTORY_LIMIT = 50;
+let chatHistory = [], chatHistoryPath = null, chatHistoryDirty = false, chatSaveTimer = null, chatServer = null;
 let modelCache = null;
 // Transparent pixels pass clicks through to the desktop. Mouse forwarding is
 // only available on Windows and macOS; elsewhere the whole window stays hit-testable.
@@ -70,7 +74,7 @@ function readModelInfo() {
 }
 
 function publicSettings() { return { ...settings, layout: { ...currentLayout }, tokenConfigured: Boolean(token || preservedEncryptedToken), tokenUnavailable: Boolean(preservedEncryptedToken), model: modelInfo(), startup: startupController?.status() || { supported: false, enabled: false, message: '正在读取启动设置。' }, fullscreen: { ...(fullscreenMonitor?.status() || { supported: false, active: false }), active: companionMode.fullscreen, ...(!settings.quietOnFullscreen ? { message: '自动全屏安静已关闭。' } : {}) } }; }
-function snapshot() { return { settings: publicSettings(), ...connection.snapshot(), companionMode: { ...companionMode }, notice: startupNotice, appVersion: app.getVersion() }; }
+function snapshot() { return { settings: publicSettings(), ...connection.snapshot(), chatHistory: chatHistory.map(entry => ({ ...entry })), companionMode: { ...companionMode }, notice: startupNotice, appVersion: app.getVersion() }; }
 
 function applyCompanionMode() {
   if (quitting) return;
@@ -157,6 +161,54 @@ function rememberPosition() {
     const next = { ...settings, petX: x, petY: y };
     try { store(next); settings = next; } catch (error) { broadcast({ type: 'notice', text: `位置未保存：${error.message}` }); }
   }, 700);
+}
+
+function chatEntry(value) {
+  if (!value || !['user', 'assistant'].includes(value.role) || typeof value.text !== 'string' || !value.text.trim()) return null;
+  const entry = { role: value.role, text: value.text.slice(0, 12000), at: Number.isFinite(value.at) ? value.at : Date.now() };
+  if (typeof value.requestId === 'string' && value.requestId && value.requestId.length <= 128) entry.requestId = value.requestId;
+  return entry;
+}
+
+function loadChatHistory() {
+  chatHistoryPath = path.join(app.getPath('userData'), 'chat-history.json');
+  chatServer = settings.server;
+  try {
+    const data = readJson(chatHistoryPath, {});
+    // A transcript saved for another server belongs to a different pet.
+    if (data?.version === 1 && data.server === settings.server && Array.isArray(data.entries)) chatHistory = data.entries.map(chatEntry).filter(Boolean).slice(-CHAT_HISTORY_LIMIT);
+  } catch { chatHistory = []; }
+}
+
+function flushChatHistory() {
+  clearTimeout(chatSaveTimer); chatSaveTimer = null;
+  if (!chatHistoryDirty || !chatHistoryPath) return;
+  try { atomicWriteJson(chatHistoryPath, { version: 1, server: chatServer, entries: chatHistory }); chatHistoryDirty = false; } catch { /* Retried on the next change or at exit. */ }
+}
+
+function setChatHistory(entries) {
+  chatHistory = entries.slice(-CHAT_HISTORY_LIMIT); chatHistoryDirty = true;
+  clearTimeout(chatSaveTimer);
+  if (!quitting) chatSaveTimer = setTimeout(flushChatHistory, 500);
+}
+
+function recordChat(value) {
+  const entry = chatEntry(value);
+  // Retries reuse the request ID: keep one question and one reply per request.
+  if (!entry || (entry.requestId && chatHistory.some(item => item.role === entry.role && item.requestId === entry.requestId))) return null;
+  setChatHistory([...chatHistory, entry]);
+  return entry;
+}
+
+function clearChatHistory() { setChatHistory([]); broadcast({ type: 'chat_history', data: [] }); return true; }
+
+function trackChat(message) {
+  if (message.type === 'speak' && message.source === 'chat') recordChat({ role: 'assistant', text: message.text, requestId: message.request_id });
+  else if (message.type === 'connection_changed') {
+    // Reconnecting to the same server keeps the transcript; a different server starts a new one.
+    if (message.server !== chatServer) { chatServer = message.server; setChatHistory([]); }
+    broadcast({ type: 'chat_history', data: chatHistory.map(entry => ({ ...entry })) });
+  }
 }
 
 function secureWindow(win, page) {
@@ -329,7 +381,15 @@ function registerIPC() {
   handle('state', () => connection.getState());
   handle('reconnect', () => { connection.reconnect(); return true; });
   handle('action', (action, requestId) => connection.action(action, requestId));
-  handle('chat', (text, requestId) => connection.chat(text, requestId));
+  handle('chat', (text, requestId) => {
+    const promise = connection.chat(text, requestId);
+    if (typeof text === 'string' && text.trim() && text.length <= 4000) {
+      const entry = recordChat({ role: 'user', text: text.trim(), requestId });
+      if (entry) broadcast({ type: 'chat_message', data: { ...entry } });
+    }
+    return promise;
+  });
+  handle('clear-chat-history', clearChatHistory);
   handle('request-status', (requestId, kind) => connection.requestStatus(requestId, kind));
   handle('config', config => connection.saveConfig(config));
   handle('personas', () => connection.personas());
@@ -451,12 +511,13 @@ else {
   app.on('second-instance', openControl);
   app.whenReady().then(() => {
     settingsPath = path.join(app.getPath('userData'), 'settings.json');
-    loadSettings();
+    loadSettings(); loadChatHistory();
     startupController = new StartupController(app);
     const startup = startupController.status(); if (startup.supported) settings.launchAtLogin = startup.enabled;
     updateChecker = new UpdateChecker({ fetchImpl: (...args) => net.fetch(...args) });
     connection = new PetConnection({ server: settings.server, token, speechPolicy: settings });
     connection.on('update', broadcast);
+    connection.on('update', trackChat);
     fullscreenMonitor = new FullscreenMonitor({ onChange: () => { applyCompanionMode(); broadcast({ type: 'settings', data: publicSettings() }); } });
     registerModelProtocol(); createWindows(); createTray(); registerIPC();
     globalShortcut.register('CommandOrControl+Alt+P', openControl);
@@ -471,6 +532,7 @@ else {
     globalShortcut.unregisterAll(); fullscreenMonitor?.stop(); connection?.stop();
     if (pet && !pet.isDestroyed()) { const [x, y] = pet.getPosition(); settings.petX = x; settings.petY = y; }
     try { if (settingsPath) store(); } catch {}
+    flushChatHistory();
     tray?.destroy(); tray = null;
   });
   app.on('window-all-closed', () => { if (quitting) app.quit(); });

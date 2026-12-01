@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld('petAPI', Object.freeze({
   reconnect: () => invoke('reconnect'),
   action: (action, requestId) => invoke('action', action, requestId),
   chat: (text, requestId) => invoke('chat', text, requestId),
+  clearChatHistory: () => invoke('clear-chat-history'),
   requestStatus: (requestId, kind) => invoke('request-status', requestId, kind),
   saveConfig: config => invoke('config', config),
   personas: () => invoke('personas'),

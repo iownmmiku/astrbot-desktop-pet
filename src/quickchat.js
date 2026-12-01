@@ -4,7 +4,7 @@ const api = window.petAPI;
 const $ = id => document.getElementById(id);
 let generation = 0, activeRequest = null, failedRequest = null, checking = false, composing = false;
 let compositionEndedAt = 0, currentName = '桌宠', unreadMessages = 0;
-const receivedIds = new Set(), obsoleteIds = new Set();
+const receivedIds = new Set(), obsoleteIds = new Set(), ownIds = new Set();
 const MAX_MESSAGES = 8;
 
 function remember(set, value) {
@@ -98,6 +98,18 @@ function appendMessage(text, role) {
   }
 }
 
+// The transcript is shared with the control panel and kept by the main process.
+function renderHistory(entries) {
+  $('messages').replaceChildren(); unreadMessages = 0; refreshUnread();
+  const list = (Array.isArray(entries) ? entries : []).filter(entry => entry?.role === 'user' || entry?.role === 'assistant');
+  for (const entry of list.slice(-MAX_MESSAGES)) {
+    if (entry.role === 'assistant') remember(receivedIds, entry.requestId);
+    appendMessage(entry.text, entry.role);
+  }
+  $('empty-state').hidden = list.length > 0;
+  showLatest();
+}
+
 function focusInput() { $('chat-input').focus({ preventScroll: true }); }
 
 async function sendChat(event, retry = false) {
@@ -108,6 +120,7 @@ async function sendChat(event, retry = false) {
   if (text.length > 4000) { status('每次最多发送 4000 字，可以分几次告诉我。', true); return; }
   const previous = failedRequest?.text === text ? failedRequest : null;
   const request = { id: previous?.id || crypto.randomUUID(), text, generation };
+  remember(ownIds, request.id);
   activeRequest = request; failedRequest = null;
   if ($('chat-input').value.trim() === text) $('chat-input').value = '';
   if (!previous) appendMessage(text, 'user');
@@ -179,7 +192,7 @@ function changeConnection() {
 }
 
 function applyStatus(data = {}) {
-  const labels = { online: '已连接', connecting: '正在连接', reconnecting: '正在重连', auth_error: '令牌需要检查', offline: '暂未连接', stopped: '暂未连接', error: '连接异常' };
+  const labels = { online: '已连接', connecting: '正在连接', retrying: '等待重连', auth_error: '令牌需要检查', offline: '暂未连接', stopped: '暂未连接', error: '连接异常' };
   $('connection-status').className = `connection-status ${data.phase || ''}`;
   $('connection-status').textContent = labels[data.phase] || '正在连接';
   $('connection-status').title = data.message || '';
@@ -222,6 +235,8 @@ api.onUpdate(message => {
   else if (message.type === 'status') applyStatus(message.data);
   else if (message.type === 'config') setName(message.data?.pet_name);
   else if (message.type === 'quickchat_opened') focusInput();
+  else if (message.type === 'chat_history') renderHistory(message.data);
+  else if (message.type === 'chat_message') { if (message.data?.role === 'user' && !ownIds.has(message.data.requestId)) appendMessage(message.data.text, 'user'); }
   else if (message.type === 'speak' && message.source === 'chat') {
     const id = message.request_id;
     if (id && (receivedIds.has(id) || obsoleteIds.has(id))) return;
@@ -237,5 +252,7 @@ api.onUpdate(message => {
 const initialGeneration = generation;
 api.snapshot().then(data => {
   if (generation !== initialGeneration) return;
-  applyStatus(data.status); setName(data.petName || data.config?.pet_name); focusInput();
+  applyStatus(data.status); setName(data.petName || data.config?.pet_name);
+  if (Array.isArray(data.chatHistory) && data.chatHistory.length) renderHistory(data.chatHistory);
+  focusInput();
 }).catch(error => status(error?.message || '暂时无法读取桌宠状态。', true));

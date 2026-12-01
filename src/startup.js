@@ -6,12 +6,15 @@ function loginTarget({ isPackaged, platform = process.platform, executable = pro
   return { supported: true, path: portableExecutable || executable, args: ['--background'], name: 'AstrBotDesktopPet' };
 }
 class StartupController {
-  constructor(app, options = {}) { this.app = app; this.target = loginTarget({ isPackaged: app.isPackaged, ...options }); }
+  constructor(app, options = {}) {
+    this.app = app; this.target = loginTarget({ isPackaged: app.isPackaged, ...options });
+    this.portable = Boolean('portableExecutable' in options ? options.portableExecutable : process.env.PORTABLE_EXECUTABLE_FILE);
+  }
   status() {
     if (!this.target.supported) return { ...this.target, enabled: false };
     try {
       const current = this.app.getLoginItemSettings(this.target);
-      return { supported: true, enabled: Boolean(current.openAtLogin && current.executableWillLaunchAtLogin !== false), message: '开机启动使用程序所在位置；移动便携 EXE 后请重新保存此设置。' };
+      return { supported: true, enabled: Boolean(current.openAtLogin && current.executableWillLaunchAtLogin !== false), message: this.portable ? '开机启动使用便携 EXE 当前所在位置；移动它后请重新保存此设置。' : '开机启动指向安装目录中的程序；卸载时会一并移除。' };
     } catch { return { supported: false, enabled: false, message: '无法读取系统启动项；其他启动设置仍可使用。' }; }
   }
   setEnabled(enabled) {

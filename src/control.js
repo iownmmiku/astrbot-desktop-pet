@@ -5,7 +5,8 @@ const $ = id => document.getElementById(id);
 let configDirty = false, connectionDirty = false, appearanceDirty = false, startupDirty = false, pendingChat = false, noticeTimer;
 let currentName = '桌宠', currentConfig = {}, currentSettings = {};
 let failedChat = null, chatContextGeneration = 0;
-const receivedChatIds = new Set();
+const receivedChatIds = new Set(), ownChatIds = new Set();
+let actionRefreshTimer = null;
 let activePage = 'home', unreadMessages = 0, focusGeneration = 0, connectionTestGeneration = 0;
 let interactionReceivedAt = 0;
 const cooldownEnds = new Map(), pendingActions = new Set(), pendingActionButtons = new Set();
@@ -54,6 +55,7 @@ function applyState(state) {
 }
 
 function renderActionButtons() {
+  let counting = false;
   for (const button of document.querySelectorAll('[data-action]')) {
     const action = button.dataset.action;
     const pending = pendingActions.has(action) || pendingActionButtons.has(button);
@@ -62,7 +64,11 @@ function renderActionButtons() {
     button.setAttribute('aria-busy', String(pending));
     button.querySelector('.action-feedback').textContent = pending ? '处理中…' : seconds ? `${seconds} 秒后可用` : '';
     button.title = pending ? `${actionNames[action]}正在处理中` : seconds ? `冷却中，还需 ${seconds} 秒` : actionNames[action];
+    if (pending || seconds > 0) counting = true;
   }
+  // Refresh only while a countdown or request is running, not forever in the tray.
+  clearTimeout(actionRefreshTimer);
+  actionRefreshTimer = counting ? setTimeout(renderActionButtons, 250) : null;
 }
 
 function applyInteractions(data) {
@@ -199,6 +205,7 @@ async function sendChat(event) {
   if (!text || pendingChat) return;
   const retrying = failedChat && failedChat.text === text;
   const requestId = retrying ? failedChat.id : crypto.randomUUID();
+  ownChatIds.add(requestId); if (ownChatIds.size > 128) ownChatIds.delete(ownChatIds.values().next().value);
   const generation = chatContextGeneration;
   const focusAtStart = focusGeneration;
   const restoreFocus = activePage === 'chat' && ['chat-input', 'send-chat', 'retry-chat'].includes(document.activeElement?.id);
@@ -230,6 +237,16 @@ async function sendChat(event) {
       if (restoreFocus && activePage === 'chat' && focusGeneration === focusAtStart && (document.activeElement === document.body || ['chat-input', 'send-chat', 'retry-chat'].includes(document.activeElement?.id))) $('chat-input').focus();
     }
   }
+}
+
+// The transcript is shared with quick chat and kept by the main process.
+function renderHistory(entries) {
+  $('messages').replaceChildren(); clearUnreadMessages();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (entry?.role === 'assistant' && entry.requestId) receivedChatIds.add(entry.requestId);
+    if (entry?.role === 'user' || entry?.role === 'assistant') appendMessage(entry.text, entry.role);
+  }
+  scrollToLatest();
 }
 
 function canonicalServer(value) {
@@ -297,13 +314,16 @@ function applyUpdates(result) {
 
 document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => showPage(button.dataset.view)));
 document.querySelectorAll('[data-action]').forEach(button => button.addEventListener('click', () => runAction(button)));
-setInterval(renderActionButtons, 250);
 document.addEventListener('focusin', event => { if (!['chat-input', 'send-chat', 'retry-chat'].includes(event.target.id)) focusGeneration++; });
 $('messages').addEventListener('scroll', () => { if (messagesAtBottom()) clearUnreadMessages(); });
 $('new-messages').addEventListener('click', scrollToLatest);
 $('chat-form').addEventListener('submit', sendChat);
 $('chat-input').addEventListener('keydown', event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendChat(); } });
-$('clear-chat').addEventListener('click', () => { $('messages').replaceChildren(); clearUnreadMessages(); $('chat-status').textContent = '已清空本页显示，插件端的聊天上下文保留。'; });
+$('clear-chat').addEventListener('click', () => {
+  $('messages').replaceChildren(); clearUnreadMessages();
+  Promise.resolve(api.clearChatHistory?.()).catch(error => notice(error?.message || '聊天记录未能清空。'));
+  $('chat-status').textContent = '已清空控制台和快聊的聊天记录；插件端的聊天上下文保留。';
+});
 $('retry-chat').addEventListener('click', () => { if (failedChat && !pendingChat) { $('chat-input').value = failedChat.text; sendChat(); } });
 $('check-chat').addEventListener('click', event => perform(event.currentTarget, async () => {
   if (!failedChat) return;
@@ -400,6 +420,8 @@ api.onUpdate(message => {
   else if (message.type === 'settings') applySettings(message.data);
   else if (message.type === 'interactions') applyInteractions(message.data);
   else if (message.type === 'notice') notice(message.text);
+  else if (message.type === 'chat_history') renderHistory(message.data);
+  else if (message.type === 'chat_message') { if (message.data?.role === 'user' && !ownChatIds.has(message.data.requestId)) appendMessage(message.data.text, 'user'); }
   else if (message.type === 'connection_changed') {
     chatContextGeneration++; failedChat = null; pendingChat = false; receivedChatIds.clear();
     cooldownEnds.clear(); pendingActions.clear(); pendingActionButtons.clear(); interactionReceivedAt = 0;
@@ -425,6 +447,7 @@ api.onUpdate(message => {
 api.snapshot().then(data => {
   applySettings(data.settings); applyState(data.state); applyStatus(data.status); applyConfig(data.config);
   applyInteractions(data.interactions);
+  if (Array.isArray(data.chatHistory) && data.chatHistory.length) renderHistory(data.chatHistory);
   currentName = data.petName || currentName; $('pet-name').textContent = currentName;
   $('app-version').textContent = `v${data.appVersion}`;
   $('desktop-version-current').textContent = data.appVersion || '未知';

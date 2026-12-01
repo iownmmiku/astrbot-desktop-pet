@@ -137,7 +137,7 @@ async function boot(t, options = {}) {
     electron, 'node:fs': fsMock, 'node:path': path, 'node:url': require('node:url'), './geometry': geometry,
     './core': {
       DEFAULT_SETTINGS: core.DEFAULT_SETTINGS, normalizeSettings: core.normalizeSettings, PetConnection: Connection,
-      readJson: () => plain(files.settings),
+      readJson: filename => plain(String(filename).endsWith('chat-history.json') ? (options.chatHistory || {}) : files.settings),
       atomicWriteJson: (filename, value) => { writes.push({ filename, value: plain(value) }); if (options.writeError) throw new Error(options.writeError); }
     },
     './startup': { StartupController: Startup }, './fullscreen': { FullscreenMonitor: Fullscreen, quickChatBounds },
@@ -419,4 +419,54 @@ test('Windows builds ship a portable EXE and a per-user installer with the app i
   assert.match(script, /\$\{ifNot\} \$\{isUpdated\}/, 'upgrades keep the login startup entry');
   assert.ok(script.includes(String.raw`DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "AstrBotDesktopPet"`));
   assert.equal(require('../src/startup').loginTarget({ platform: 'win32', isPackaged: true, isolated: false, executable: String.raw`C:\Pet.exe` }).name, 'AstrBotDesktopPet', 'the uninstaller removes the same value name the app writes');
+});
+
+const timerFor = (h, delay) => [...h.timers.entries()].find(([, timer]) => !timer.interval && timer.delay === delay);
+const messagesOf = (win, type) => win.messages.filter(({ message }) => message.type === type).map(({ message }) => message);
+
+test('chat questions and replies form one transcript shared by every window, without duplicates on retry', async t => {
+  const h = await boot(t), control = h.windowFor('control'), pet = h.windowFor('pet');
+  await h.invoke('chat', control, '今天好累', 'req-1');
+  await h.invoke('chat', control, '今天好累', 'req-1');
+  h.connection.emit('update', { type: 'speak', text: '辛苦啦，抱抱。', source: 'chat', request_id: 'req-1' });
+  h.connection.emit('update', { type: 'speak', text: '辛苦啦，抱抱。', source: 'chat', request_id: 'req-1' });
+  h.connection.emit('update', { type: 'speak', text: '唔姆唔姆', source: 'feed', request_id: 'feed-1' });
+  assert.deepEqual(messagesOf(pet, 'chat_message').map(message => message.data.text), ['今天好累'], 'other windows learn about the question once');
+  await h.invoke('open-quick-chat', pet); const quick = h.windowFor('quickchat'); quick.ready();
+  const history = (await h.invoke('snapshot', quick)).value.chatHistory;
+  assert.deepEqual(plain(history.map(({ role, text, requestId }) => ({ role, text, requestId }))), [
+    { role: 'user', text: '今天好累', requestId: 'req-1' },
+    { role: 'assistant', text: '辛苦啦，抱抱。', requestId: 'req-1' }
+  ], 'only chat turns are stored; interaction replies are not');
+});
+
+test('the transcript is saved shortly after changes, flushed at exit and restored for the same server only', async t => {
+  const h = await boot(t), control = h.windowFor('control');
+  await h.invoke('chat', control, '晚安', 'req-2');
+  const [id, timer] = timerFor(h, 500); h.timers.delete(id); timer.fn();
+  const saved = h.writes.filter(item => String(item.filename).endsWith('chat-history.json')).at(-1);
+  assert.equal(saved.value.server, core.DEFAULT_SETTINGS.server);
+  assert.deepEqual(saved.value.entries.map(entry => entry.text), ['晚安']);
+  const restored = await boot(t, { chatHistory: saved.value });
+  assert.deepEqual(plain((await restored.invoke('snapshot', restored.windowFor('control'))).value.chatHistory.map(entry => entry.text)), ['晚安']);
+  const otherServer = await boot(t, { chatHistory: { ...saved.value, server: 'https://other.example' } });
+  assert.deepEqual(plain((await otherServer.invoke('snapshot', otherServer.windowFor('control'))).value.chatHistory), [], 'a transcript from another server is not shown');
+  const exiting = await boot(t);
+  await exiting.invoke('chat', exiting.windowFor('control'), '明天见', 'req-3');
+  exiting.app.emit('before-quit');
+  assert.deepEqual(exiting.writes.filter(item => String(item.filename).endsWith('chat-history.json')).at(-1).value.entries.map(entry => entry.text), ['明天见']);
+  assert.equal(exiting.timers.size, 0);
+});
+
+test('reconnecting keeps the transcript, switching servers or clearing empties it for every window', async t => {
+  const h = await boot(t), control = h.windowFor('control'), pet = h.windowFor('pet');
+  await h.invoke('chat', control, '在吗', 'req-4');
+  h.connection.emit('update', { type: 'connection_changed', server: core.DEFAULT_SETTINGS.server });
+  assert.deepEqual(messagesOf(pet, 'chat_history').at(-1).data.map(entry => entry.text), ['在吗']);
+  h.connection.emit('update', { type: 'connection_changed', server: 'https://other.example' });
+  assert.deepEqual(plain(messagesOf(pet, 'chat_history').at(-1).data), []);
+  await h.invoke('chat', control, '新的开始', 'req-5');
+  assert.equal((await h.invoke('clear-chat-history', control)).ok, true);
+  assert.deepEqual(plain(messagesOf(control, 'chat_history').at(-1).data), []);
+  assert.deepEqual(plain((await h.invoke('snapshot', control)).value.chatHistory), []);
 });

@@ -336,3 +336,40 @@ test('compatibility reports the minimum plugin requirement without promising fut
   assert.match(summary.textContent, /已满足最低插件版本 0.5.0/);
   assert.match(summary.textContent, /不保证所有未来版本兼容/);
 });
+
+test('the shared transcript restores on open and shows questions asked from quick chat', async t => {
+  let cleared = 0;
+  const history = [{ role: 'user', text: '早上好', requestId: 'a' }, { role: 'assistant', text: '早安！', requestId: 'a' }];
+  const ui = await screen(t, {
+    snapshot: async () => ({ settings: { server: 'http://127.0.0.1:9898', scale: 1, alwaysOnTop: true }, status: { phase: 'online' }, state: null, config: {}, appVersion, chatHistory: history }),
+    chat: async () => ({ reply: '' }), clearChatHistory: async () => { cleared++; return true; }
+  });
+  const texts = () => [...ui.w.document.querySelectorAll('#messages .message-body')].map(node => node.textContent);
+  assert.deepEqual(texts(), ['早上好', '早安！']);
+  ui.emit({ type: 'speak', text: '早安！', source: 'chat', request_id: 'a' });
+  assert.deepEqual(texts(), ['早上好', '早安！'], 'a restored reply is not shown twice');
+  ui.emit({ type: 'chat_message', data: { role: 'user', text: '快聊里问的', requestId: 'q1' } });
+  assert.deepEqual(texts(), ['早上好', '早安！', '快聊里问的']);
+  ui.byId('clear-chat').click(); await tick();
+  assert.equal(cleared, 1); assert.deepEqual(texts(), []);
+  ui.emit({ type: 'chat_history', data: [{ role: 'user', text: '重新连接后', requestId: 'b' }] });
+  assert.deepEqual(texts(), ['重新连接后']);
+});
+
+test('a question sent from the control panel is not duplicated by its own broadcast', async t => {
+  let sentId;
+  const ui = await screen(t, { chat: async (text, id) => { sentId = id; return { reply: '' }; } });
+  ui.byId('chat-input').value = '只出现一次'; ui.submit('chat-form'); await tick();
+  ui.emit({ type: 'chat_message', data: { role: 'user', text: '只出现一次', requestId: sentId } });
+  assert.equal(ui.w.document.querySelectorAll('#messages .message.user').length, 1);
+});
+
+test('action buttons refresh only while a countdown is running', async t => {
+  const ui = await screen(t);
+  const scheduled = [];
+  ui.w.setTimeout = (fn, delay) => { scheduled.push(delay); return scheduled.length; };
+  ui.emit({ type: 'interactions', data: { cooldowns: { feed: 0 }, received_at_ms: Date.now() } });
+  assert.deepEqual(scheduled, [], 'nothing keeps running while idle in the tray');
+  ui.emit({ type: 'interactions', data: { cooldowns: { feed: 3 }, received_at_ms: Date.now() + 1 } });
+  assert.deepEqual(scheduled, [250]);
+});

@@ -316,3 +316,23 @@ test('copy failure stays beside the reply, permits retry, and does not steal foc
   assert.equal(copy.disabled, false);
   fail = false; copy.click(); await tick(); assert.equal(copy.textContent, '已复制');
 });
+
+test('quick chat restores the shared transcript and shows questions asked in the control panel', async t => {
+  const history = Array.from({ length: 12 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', text: `第${i}条`, requestId: `r${Math.floor(i / 2)}` }));
+  const ui = await screen(t, { snapshot: async () => ({ settings: {}, status: { phase: 'online' }, state: null, config: {}, petName: '小花', chatHistory: history }) });
+  const texts = () => [...ui.w.document.querySelectorAll('#messages .message-text')].map(node => node.textContent);
+  assert.deepEqual(texts(), history.slice(-8).map(entry => entry.text), 'only the latest messages fit the small window');
+  assert.equal(ui.byId('empty-state').hidden, true);
+  ui.emit({ type: 'speak', text: '第11条', source: 'chat', request_id: 'r5' });
+  assert.equal(texts().filter(text => text === '第11条').length, 1);
+  ui.emit({ type: 'chat_message', data: { role: 'user', text: '控制台里问的', requestId: 'c1' } });
+  assert.equal(texts().at(-1), '控制台里问的');
+  ui.emit({ type: 'chat_history', data: [] });
+  assert.deepEqual(texts(), []); assert.equal(ui.byId('empty-state').hidden, false);
+});
+
+test('quick chat labels the retrying phase as waiting to reconnect', async t => {
+  const ui = await screen(t);
+  ui.emit({ type: 'status', data: { phase: 'retrying', message: '连接中断，正在重试，4 秒后重连' } });
+  assert.equal(ui.byId('connection-status').textContent, '等待重连');
+});
