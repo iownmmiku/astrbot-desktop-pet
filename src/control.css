@@ -30,6 +30,7 @@
 .update-heading{display:flex;align-items:flex-start;gap:16px;justify-content:space-between}
 .update-heading h3{margin-bottom:8px}
 .update-heading .form-note{margin:0}
+.form-note.caution{color:#8a6c3d!important}
 .update-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px;margin-top:20px}
 .update-card{border:1px solid #e2e6d8;border-radius:8px;padding:18px;background:#f8f9f2;min-width:0}
 .update-card h4{font-size:13px;margin:0 0 12px;font-weight:600}

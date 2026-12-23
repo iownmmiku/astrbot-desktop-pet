@@ -5,7 +5,7 @@ const $ = id => document.getElementById(id);
 let settings = {}, config = {}, state = null, application = null, model = null, modelKey = '', loadGeneration = 0;
 let lastSpeech = 0, lastInteraction = Date.now(), chatterTimer, clickTimer, pointer = null;
 let baseWidth = 1, baseHeight = 1;
-let modelExtras = { eyeIds: [], happy: [], mild: [] }, expressionTimer = null, lastVisual = { action: '', at: 0 };
+let modelExtras = { eyeIds: [], head: [], face: [], reactions: {} }, expressionTimer = null, lastVisual = { action: '', at: 0 };
 let companionFullscreen = false, speechHovered = false;
 let layout = { width: 360, height: 500, canvasWidth: 360, canvasHeight: 390, modelBoxWidth: 315, modelBoxHeight: 367, footY: 384, effectiveScale: 1 };
 const speechQueue = new PetSpeech.SpeechQueue({ onChange: ({ current, pending, paused }) => {
@@ -56,16 +56,16 @@ async function loadModel() {
   if (modelKey === key) { fitModel(); return; }
   modelKey = key; const generation = ++loadGeneration;
   if (model) { resetExpression(); application.stage.removeChild(model); model.destroy(); model = null; }
-  modelExtras = { eyeIds: [], happy: [], mild: [] };
+  modelExtras = { eyeIds: [], head: [], face: [], reactions: {} };
   $('fallback').hidden = false; $('live2d').hidden = true;
-  if (!url) return;
+  if (!url) { if (settings.model?.error) speak(`先用小猫陪你。\n${settings.model.error}`, 20000); return; }
   try {
     if (!window.PIXI?.live2d?.Live2DModel || !window.Live2DCubismCore) throw new Error('缺少 Live2D 运行组件');
     if (!application) application = new PIXI.Application({ view: $('live2d'), width: layout.canvasWidth, height: layout.canvasHeight, resolution: Math.min(window.devicePixelRatio || 1, 2), autoDensity: true, backgroundAlpha: 0, antialias: true });
     const nextModel = await PIXI.live2d.Live2DModel.from(url, { autoInteract: false });
     const extras = await prepareModelExtras(nextModel, url);
     if (generation !== loadGeneration) { nextModel.destroy(); return; }
-    model = nextModel; modelExtras = extras;
+    model = nextModel; modelExtras = extras; settleAfterMotions(nextModel);
     // Runs after blinking/motions and before the frame is drawn, so closed eyes win.
     nextModel.internalModel?.on?.('beforeModelUpdate', () => {
       if (state?.is_sleeping !== true || model !== nextModel) return;
@@ -87,9 +87,30 @@ async function loadModel() {
   }
 }
 
+// VTube Studio style models have readable names instead of standard parameters,
+// motion groups and hit areas. Names decide first, from best to acceptable match.
+const HAPPY = /(^|[^a-z])(happy|smil|joy|laugh|exc[ie]t)|开心|開心|高兴|笑/;
+const EXPRESSION_NAMES = {
+  feed: [/(^|[^a-z])(eat|food|rice|meal|snack)|吃|食|饭|飯/, /(^|[^a-z])(hungry|yum)|饿|餓/, HAPPY],
+  clean: [/(^|[^a-z])(bath|clean|wash|bubble)|洗|泡/, /(^|[^a-z])(flower|sparkl|shin)|花|闪|閃/, HAPPY],
+  play: [/(^|[^a-z])(shy|blush|tere)|害羞|脸红|臉紅|照れ/, /(^|[^a-z])(love|heart|kiss)|爱|愛|喜欢/, HAPPY],
+  poke: [/(^|[^a-z])(shock|surpris|bang(?!s)|sweat|exclam)|惊|驚|汗/],
+  wake: [HAPPY]
+};
+const MOTION_NAMES = {
+  feed: /(^|[^a-z])(eat|feed|food)|吃|食/, clean: /(^|[^a-z])(clean|bath|wash)|洗/,
+  play: /(^|[^a-z])(pat(?![a-z])|touch|nade)|摸|撫/, poke: /(^|[^a-z])(poke|tap|flick|surpris|shock)|戳|惊/,
+  sleep: /(^|[^a-z])(sleep|doze)|睡|眠/, wake: /(^|[^a-z])(wake|awake|hello|greet|celebrat)|起床|醒/
+};
+// Never used as a reaction: angry or crying faces, and toggles that undress the model.
+const UNWANTED = /(^|[^a-z])(angry|anger|rage|mad|sad|cry|tear|hurt|dead|cloth|(un)?dress|strip|naked|nude)|怒|生气|生氣|哭|泪|淚|难过|難過|伤心|傷心|脱|脫|衣/;
+const HEAD_AREA = /head|face|頭|头|脸/i;
+const words = name => String(name || '').replace(/([a-z\d])([A-Z])/g, '$1 $2').toLowerCase();
+const pick = list => list[Math.floor(Math.random() * list.length)];
+
 function playMotion(action) {
   if (!model) return false;
-  const groups = Object.keys(model.internalModel?.motionManager?.definitions || {});
+  const definitions = model.internalModel?.motionManager?.definitions || {}, groups = Object.keys(definitions);
   const patterns = {
     sleep: /sleep|rest|寝|眠/i, wake: /wake|awake|起床/i,
     walk: /walk|move|run|歩/i, idle: /^idle$|stand|待機/i,
@@ -97,39 +118,93 @@ function playMotion(action) {
     play: /tap.?body|touch|pat|摸/i, poke: /tap|touch|flick|戳/i
   };
   const group = groups.find(name => patterns[action]?.test(name));
-  if (!group) return false;
-  Promise.resolve(model.motion(group)).catch(() => {});
+  if (group) { Promise.resolve(model.motion(group)).catch(() => {}); return true; }
+  // Such models often keep every motion in one unnamed group: go by file name.
+  const wanted = MOTION_NAMES[action], choices = [];
+  if (wanted) for (const name of groups) (Array.isArray(definitions[name]) ? definitions[name] : []).forEach((item, index) => {
+    const file = words(String(item?.File || '').split('/').pop());
+    if (wanted.test(file) && !UNWANTED.test(file)) choices.push([name, index]);
+  });
+  if (!choices.length) return false;
+  Promise.resolve(model.motion(...pick(choices))).catch(() => {});
   return true;
 }
 
-// Classifies a model's expressions by their parameters so any Cubism model gets
-// sensible reactions: smiling mouth / smiling eyes / blush count as happy,
-// a strongly downturned mouth (angry, crying, sulking) is never used for play.
+// Without an idle motion nothing overwrites the last frame of a finished motion,
+// so its props and effects would stay on screen. Ease them back to the defaults.
+function settleAfterMotions(target) {
+  const internal = target.internalModel, manager = internal?.motionManager, parameters = internal?.coreModel?.getModel?.()?.parameters;
+  if (!parameters || manager?.definitions?.[manager.groups?.idle ?? 'Idle']?.length) return;
+  let until = 0;
+  manager.on('motionStart', () => { until = 0; });
+  manager.on('motionFinish', () => { until = performance.now() + 500; });
+  // Runs before the library saves the pose, so the change lasts beyond this frame.
+  internal.on('afterMotionUpdate', () => {
+    if (!until) return;
+    const done = performance.now() >= until, { values, defaultValues } = parameters;
+    for (let i = 0; i < values.length; i++) values[i] += (defaultValues[i] - values[i]) * (done ? 1 : 0.25);
+    if (done) until = 0;
+  });
+}
+
+// Classifies expressions without a telling name by their parameters: smiling
+// mouth / smiling eyes / blush count as happy, a strongly downturned mouth
+// (angry, crying, sulking) is never used for play. NaN means the expression
+// moves no part of the face, e.g. an outfit or prop toggle, and is not used.
 function expressionScore(parameters) {
-  let score = 0;
+  let score = 0, face = false;
   for (const parameter of Array.isArray(parameters) ? parameters : []) {
     const id = String(parameter?.Id || ''), value = Number(parameter?.Value) || 0;
+    if (/Eye|Brow|Mouth|Smile|Tere|Blush|Cheek/i.test(id)) face = true;
     if (/MouthForm/i.test(id)) score += value;
     else if (/Smile|Tere|Blush|Cheek/i.test(id)) score += value * 0.5;
   }
-  return score;
+  return face ? score : NaN;
+}
+
+// Models without a head hit area: the visible parts that swing along when the
+// head tilts are the head. Long hair swings too, so the parts that open and
+// close the eyes and mouth are kept as well: overHead() ends the head at the
+// chin below them. Measured once, before the model is first drawn.
+function findHeadParts(target, eyeIds) {
+  const internal = target.internalModel, core = internal?.coreModel, raw = core?.getModel?.();
+  if (!raw?.parameters || Object.keys(internal.hitAreas || {}).some(name => HEAD_AREA.test(name))) return { head: [], face: [] };
+  const { ids, values, minimumValues, maximumValues } = raw.parameters, count = raw.drawables.count;
+  const movedBy = test => {
+    const used = Array.from(ids).flatMap((id, i) => test(id) ? [i] : []);
+    const pose = source => { used.forEach((i, k) => { values[i] = source[k]; }); core.update(); return Array.from({ length: count }, (_, i) => core.getDrawableVertices(i).slice()); };
+    const rest = used.map(i => values[i]), low = pose(used.map(i => minimumValues[i])), high = pose(used.map(i => maximumValues[i]));
+    pose(rest);
+    const shift = low.map((points, i) => core.getDrawableOpacity(i) > 0 && core.getDrawableDynamicFlagIsVisible(i)
+      ? points.reduce((sum, value, k) => sum + Math.abs(value - high[i][k]), 0) / points.length : 0);
+    const most = Math.max(...shift);
+    return most > 0 ? shift.flatMap((value, i) => value >= most * 0.3 ? [i] : []) : [];
+  };
+  const eyes = movedBy(id => eyeIds.includes(id)), mouth = movedBy(id => /^param_?mouth_?open_?y$/i.test(id));
+  return { head: movedBy(id => /^param_?angle_?z$/i.test(id)), face: eyes.length && mouth.length ? [...eyes, ...mouth] : [] };
 }
 
 async function prepareModelExtras(target, url) {
   const json = target.internalModel?.settings?.json || {};
   const blink = (Array.isArray(json.Groups) ? json.Groups : []).find(group => group?.Name === 'EyeBlink');
-  const extras = { eyeIds: Array.isArray(blink?.Ids) && blink.Ids.length ? blink.Ids.filter(id => typeof id === 'string') : ['ParamEyeLOpen', 'ParamEyeROpen'], happy: [], mild: [] };
+  const eyeIds = Array.isArray(blink?.Ids) && blink.Ids.length ? blink.Ids.filter(id => typeof id === 'string') : ['ParamEyeLOpen', 'ParamEyeROpen'];
   const expressions = Array.isArray(json.FileReferences?.Expressions) ? json.FileReferences.Expressions : [];
+  const names = expressions.map(item => words(item?.Name || item?.File)), happy = [], mild = [], reactions = {};
   await Promise.all(expressions.map(async (item, index) => {
+    if (UNWANTED.test(names[index])) return;
     try {
       const data = await (await fetch(new URL(item.File, url))).json();
       const score = expressionScore(data?.Parameters);
-      if (score > 0.2) extras.happy.push(index);
-      if (score >= -0.5) extras.mild.push(index);
+      if (score > 0.2) happy.push(index);
+      if (score >= -0.5) mild.push(index);
     } catch { /* An unreadable expression is simply not used. */ }
   }));
-  extras.happy.sort((a, b) => a - b); extras.mild.sort((a, b) => a - b);
-  return extras;
+  happy.sort((a, b) => a - b); mild.sort((a, b) => a - b);
+  for (const [action, patterns] of Object.entries(EXPRESSION_NAMES)) {
+    const named = patterns.map(pattern => names.flatMap((name, index) => pattern.test(name) && !UNWANTED.test(name) ? [index] : []));
+    reactions[action] = named.find(pool => pool.length) || (action === 'poke' ? mild : happy);
+  }
+  return { eyeIds, ...findHeadParts(target, eyeIds), reactions };
 }
 
 function resetExpression() {
@@ -138,11 +213,11 @@ function resetExpression() {
 }
 
 // Shows a reaction for a few seconds, then returns to the neutral face.
-function showExpression(pool) {
+function showExpression(pool = []) {
   if (!model || !pool.length) return false;
   clearTimeout(expressionTimer);
   const target = model;
-  Promise.resolve(target.expression(pool[Math.floor(Math.random() * pool.length)])).catch(() => {});
+  Promise.resolve(target.expression(pick(pool))).catch(() => {});
   expressionTimer = setTimeout(() => { if (model === target) resetExpression(); }, 4000);
   return true;
 }
@@ -151,12 +226,12 @@ function applySleepState(previousSleeping) {
   const sleeping = state?.is_sleeping === true;
   $('sleep-badge').hidden = !sleeping;
   $('fallback').classList.toggle('sleeping', sleeping);
-  if (sleeping !== previousSleeping) playMotion(sleeping ? 'sleep' : 'wake');
+  if (sleeping !== (previousSleeping === true)) playMotion(sleeping ? 'sleep' : 'wake');
   if (sleeping) {
     speechQueue.clearPassive(); resetExpression();
     // Head drops slightly while dozing; the eyes are closed in beforeModelUpdate.
     try { model?.internalModel?.focusController?.focus(0, -0.6); } catch {}
-  } else if (previousSleeping === true) showExpression(modelExtras.happy);
+  } else if (previousSleeping === true) showExpression(modelExtras.reactions.wake);
 }
 
 function interactVisual(action = 'poke') {
@@ -166,20 +241,34 @@ function interactVisual(action = 'poke') {
   lastVisual = { action, at: now };
   if (model) {
     playMotion(action);
-    if (!state?.is_sleeping) showExpression(action === 'poke' ? modelExtras.mild : modelExtras.happy);
+    if (!state?.is_sleeping) showExpression(modelExtras.reactions[action]);
   } else {
     $('fallback').classList.remove('happy'); void $('fallback').offsetWidth; $('fallback').classList.add('happy');
   }
+}
+
+// Whether a point on the canvas is over the head found by findHeadParts().
+function overHead(x, y) {
+  const { head, face } = modelExtras;
+  if (!head.length) return false;
+  const around = parts => {
+    const boxes = parts.map(index => model.internalModel.getDrawableBounds(index));
+    return { left: Math.min(...boxes.map(box => box.x)), right: Math.max(...boxes.map(box => box.x + box.width)),
+      top: Math.min(...boxes.map(box => box.y)), bottom: Math.max(...boxes.map(box => box.y + box.height)) };
+  };
+  const point = model.toModelPosition(new PIXI.Point(x, y)), area = around(head);
+  if (face.length) { const features = around(face); area.bottom = Math.min(area.bottom, features.bottom + (features.bottom - features.top) / 2); }
+  return point.x >= area.left && point.x <= area.right && point.y >= area.top && point.y <= area.bottom;
 }
 
 // Clicking the head pets (摸摸); anywhere else pokes. Live2D models report their
 // own hit areas; the built-in cat's head is the upper part of the drawing.
 function tapAction(event) {
   if (model && !$('live2d').hidden) {
-    const rect = $('live2d').getBoundingClientRect();
+    const rect = $('live2d').getBoundingClientRect(), x = event.clientX - rect.left, y = event.clientY - rect.top;
     try {
-      const areas = model.hitTest(event.clientX - rect.left, event.clientY - rect.top) || [];
-      if (areas.some(name => /head|face|頭|头|脸/i.test(String(name)))) return 'play';
+      const areas = model.hitTest(x, y) || [];
+      if (areas.some(name => HEAD_AREA.test(String(name))) || overHead(x, y)) return 'play';
     } catch {}
     return 'poke';
   }

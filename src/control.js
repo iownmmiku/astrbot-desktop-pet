@@ -124,7 +124,7 @@ function applySettings(settings) {
   if (!connectionDirty) {
     $('server').value = settings.server;
     $('token').placeholder = settings.tokenConfigured ? '已保存令牌，同地址留空保留' : '未设置令牌';
-    $('token-note').textContent = settings.tokenUnavailable ? '原令牌暂时无法解密，请重新输入；未修改时会保留原加密数据。' : settings.tokenConfigured ? '令牌已加密保存在当前系统账户下；同地址留空会保留，更换地址需重新填写。' : '与 AstrBot 插件中的 auth_token 保持一致。';
+    $('token-note').textContent = settings.tokenUnavailable ? '原令牌暂时无法解密，请重新输入；未修改时会保留原加密数据。' : settings.tokenConfigured ? '令牌已加密保存在当前系统账户下；同地址留空会保留，更换地址需重新填写。' : '与 AstrBot 桌宠插件设置中的“连接令牌”保持一致。';
   }
   if (!appearanceDirty) {
     $('scale').value = settings.scale;
@@ -258,8 +258,19 @@ function canonicalServer(value) {
   } catch { return String(value || '').trim(); }
 }
 
+// Plain http is fine on this computer or a home network, but not across the internet.
+function plainPublicServer(value) {
+  let url;
+  try { url = new URL(canonicalServer(value)); } catch { return false; }
+  const host = url.hostname.replace(/^\[|\]$/g, ''), isAddress = host.includes(':') || /^[\d.]+$/.test(host);
+  if (url.protocol !== 'http:') return false;
+  if (isAddress) return !/^(0|10|127)\.|^192\.168\.|^172\.(1[6-9]|2\d|3[01])\.|^169\.254\.|^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|^::1$|^f[cd]|^fe[89ab]/i.test(host);
+  return host.includes('.') && !/\.(localhost|local|lan|home|internal)$/i.test(host);
+}
+
 function connectionDraft() { return { server: $('server').value, token: $('token').value, clearToken: $('clear-token').checked }; }
 function updateConnectionTokenHint() {
+  $('connection-plain-hint').hidden = !plainPublicServer($('server').value);
   const changed = canonicalServer($('server').value) !== canonicalServer(currentSettings.server || '');
   $('connection-token-hint').textContent = $('clear-token').checked ? '测试与保存时均不使用原令牌。' : $('token').value.trim() ? '测试与保存将使用本次填写的令牌。' : changed ? '地址已改变且未填写令牌：测试与保存均不沿用原服务器令牌；保存后会清除旧令牌。' : currentSettings.tokenConfigured ? '地址未改变，留空测试与保存时会保留已保存令牌。' : '本次测试与保存均不携带令牌。';
 }

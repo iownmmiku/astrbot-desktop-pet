@@ -40,7 +40,7 @@ async function testConnection(input, saved, { fetchImpl = globalThis.fetch, WebS
     const timer = setTimeout(() => controller.abort(), timeout);
     try {
       const response = await fetchImpl(endpoint(server, 'api/state'), { headers, signal: controller.signal, redirect: 'error' });
-      if (response.status === 401 || response.status === 403) return { ok: false, status: response.status, denied: true, message: '服务可达，但令牌不匹配。' };
+      if (response.status === 401 || response.status === 403) return { ok: false, status: response.status, denied: true, message: '服务可达，但令牌未填写或不匹配。' };
       if (!response.ok) return { ok: false, status: response.status, message: `HTTP ${response.status}，请检查地址和反向代理路径。` };
       const result = await boundedJson(response);
       if (!sanitizeState(result?.state)) return { ok: false, status: response.status, message: '地址可达，但返回的不是有效桌宠状态。' };
@@ -68,7 +68,7 @@ async function testConnection(input, saved, { fetchImpl = globalThis.fetch, WebS
       });
       socket.on('unexpected-response', (_request, response) => {
         response.resume();
-        finish({ ok: false, status: response.statusCode, denied: [401, 403].includes(response.statusCode), message: [401, 403].includes(response.statusCode) ? 'WebSocket 令牌不匹配。' : `WebSocket 握手失败（HTTP ${response.statusCode}）。` });
+        finish({ ok: false, status: response.statusCode, denied: [401, 403].includes(response.statusCode), message: [401, 403].includes(response.statusCode) ? 'WebSocket 令牌未填写或不匹配。' : `WebSocket 握手失败（HTTP ${response.statusCode}）。` });
       });
       socket.on('error', () => finish({ ok: false, status: 0, message: 'WebSocket 无法连接，请检查地址或代理。' }));
       socket.on('close', () => finish({ ok: false, status: 0, message: 'WebSocket 在同步前关闭。' }));
@@ -79,7 +79,7 @@ async function testConnection(input, saved, { fetchImpl = globalThis.fetch, WebS
   const authenticated = httpResult.ok || wsResult.ok;
   return { server, ok: httpResult.ok && wsResult.ok, tokenReused,
     http: httpResult, websocket: wsResult,
-    auth: { ok: denied ? false : authenticated ? true : null, message: denied ? '令牌校验未通过。' : authenticated ? (token ? '当前令牌已通过校验。' : '服务接受无令牌连接。') : '尚未连通服务，无法确认令牌。' },
+    auth: { ok: denied ? false : authenticated ? true : null, message: denied ? '令牌校验未通过，请填写 AstrBot 桌宠插件设置中的连接令牌。' : authenticated ? (token ? '当前令牌已通过校验。' : '服务接受无令牌连接。') : '尚未连通服务，无法确认令牌。' },
     message: tokenReused ? '测试使用已保存的令牌，没有保存或切换连接。' : '仅测试当前填写内容，没有保存或切换连接。' };
 }
 

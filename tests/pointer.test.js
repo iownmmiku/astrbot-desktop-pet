@@ -17,7 +17,20 @@ const EXPRESSIONS = {
   'exp/F06.exp3.json': [{ Id: 'ParamEyeLOpen', Value: 2, Blend: 'Multiply' }, { Id: 'ParamMouthForm', Value: -0.4 }]
 };
 
-async function petPage(t, { live2d = false, alpha = 0, hitAreas = [] } = {}) {
+const TAP_MOTIONS = { Idle: [{}], TapBody: [{}] };
+const named = (...names) => Object.fromEntries(names.map((name, i) => [`${name}.exp3.json`, [{ Id: `ParamExpression${i}`, Value: 1 }]]));
+
+// Five parts: the head (0) swings with the head angle, the body (1) barely moves,
+// a hidden part (2) swings the most and must be ignored; the eyes (3) and the
+// mouth (4) open and close.
+function fakeCore() {
+  const parameters = { ids: ['ParamAngleX', 'ParamAngleZ', 'ParamProp', 'EyeL', 'ParamMouthOpenY'], values: [0, 0, 0, 1, 0], defaultValues: [0, 0, 0, 1, 0], minimumValues: [-30, -30, 0, 0, 0], maximumValues: [30, 30, 1, 1, 1] };
+  const follows = [[1, 1], [1, 0.1], [1, 5], [3, 1], [4, 1]];
+  return { parameters, update() {}, getModel: () => ({ parameters, drawables: { count: follows.length } }),
+    getDrawableVertices: i => [parameters.values[follows[i][0]] * follows[i][1], 0], getDrawableOpacity: i => i === 2 ? 0 : 1, getDrawableDynamicFlagIsVisible: () => true };
+}
+
+async function petPage(t, { live2d = false, alpha = 0, hitAreas = [], files = EXPRESSIONS, definitions = TAP_MOTIONS, core = {}, modelError } = {}) {
   const listeners = [], through = [], focus = [], actions = [], expressions = [], params = [], motions = [], looks = [];
   let resets = 0;
   const dom = new JSDOM(source('pet.html'), { url: 'https://pet.local/', runScripts: 'outside-only', pretendToBeVisual: true });
@@ -34,22 +47,24 @@ async function petPage(t, { live2d = false, alpha = 0, hitAreas = [] } = {}) {
   let model = null;
   if (live2d) {
     const vector = { set() {} }, handlers = {};
-    const json = { Groups: [{ Name: 'EyeBlink', Ids: ['EyeL', 'EyeR'] }], FileReferences: { Expressions: Object.keys(EXPRESSIONS).map(File => ({ File })) } };
+    const json = { Groups: [{ Name: 'EyeBlink', Ids: ['EyeL', 'EyeR'] }], FileReferences: { Expressions: Object.keys(files).map(File => ({ File })) } };
+    const motionHandlers = {};
     model = { internalModel: { width: 300, height: 400, settings: { json },
-      motionManager: { definitions: { Idle: [{}], TapBody: [{}] }, expressionManager: { resetExpression: () => { resets++; } } },
+      motionManager: { definitions, groups: { idle: 'Idle' }, on: (name, fn) => { motionHandlers[name] = fn; }, emit: name => motionHandlers[name]?.(), expressionManager: { resetExpression: () => { resets++; } } },
+      getDrawableBounds: i => [{ x: 50, y: 20, width: 100, height: 100 }, { x: 60, y: 120, width: 80, height: 180 }, null, { x: 70, y: 60, width: 60, height: 15 }, { x: 90, y: 90, width: 20, height: 10 }][i],
       focusController: { focus: (x, y) => looks.push([x, y]) },
-      coreModel: { setParameterValueById: (id, value) => params.push([id, value]) },
+      coreModel: { ...core, setParameterValueById: (id, value) => params.push([id, value]) },
       on: (name, fn) => { (handlers[name] ||= []).push(fn); }, emit: name => (handlers[name] || []).forEach(fn => fn()) },
       scale: vector, anchor: vector, position: vector, hitTest: () => hitAreas,
-      destroy() {}, focus: (x, y) => focus.push([x, y]), motion: async group => { motions.push(group); }, expression: async index => { expressions.push(index); } };
-    w.fetch = async url => ({ json: async () => ({ Parameters: EXPRESSIONS[String(url).replace('petmodel://local/', '')] }) });
-    w.PIXI = { Application: class { constructor() { this.stage = { addChild() {}, removeChild() {} }; this.renderer = renderer; this.ticker = {}; } stop() {} start() {} },
+      destroy() {}, focus: (x, y) => focus.push([x, y]), toModelPosition: point => point, motion: async (group, index) => { motions.push(index === undefined ? group : `${group}#${index}`); }, expression: async index => { expressions.push(index); } };
+    w.fetch = async url => ({ json: async () => ({ Parameters: files[decodeURIComponent(String(url).replace('petmodel://local/', ''))] }) });
+    w.PIXI = { Point: class { constructor(x, y) { this.x = x; this.y = y; } }, Application: class { constructor() { this.stage = { addChild() {}, removeChild() {} }; this.renderer = renderer; this.ticker = {}; } stop() {} start() {} },
       live2d: { Live2DModel: { from: async () => model } } };
     w.Live2DCubismCore = {};
   }
   w.petAPI = {
     onUpdate: fn => listeners.push(fn),
-    snapshot: async () => ({ settings: { model: live2d ? { url: 'petmodel://local/a.model3.json', path: 'a' } : { url: '' } }, status: { phase: 'online' }, state: { is_sleeping: false }, config: {} }),
+    snapshot: async () => ({ settings: { model: live2d ? { url: 'petmodel://local/a.model3.json', path: 'a' } : { url: '', error: modelError } }, status: { phase: 'online' }, state: { is_sleeping: false }, config: {} }),
     setMouseThrough: async ignore => { through.push(ignore); return ignore; },
     openControl: async () => {}, openQuickChat: async () => {}, dragStart: async () => {}, dragStop: async () => {}, petActive: async () => {}, action: async action => { actions.push(action); }
   };
@@ -172,4 +187,81 @@ test('sleeping closes the eyes every frame, drops the head and wakes with a smil
   assert.ok([0, 2].includes(page.expressions.at(-1)), 'waking up shows a happy face');
   page.params.length = 0; page.model.internalModel.emit('beforeModelUpdate');
   assert.deepEqual(page.params, []);
+});
+
+// Replays one action many times, far enough apart not to count as an echo.
+function react(page, action, times = 30) {
+  page.expressions.length = 0; page.motions.length = 0;
+  for (let i = 0; i < times; i++) {
+    const now = page.w.Date.now() + 2000; page.w.Date.now = () => now;
+    page.emit({ type: 'speak', text: '好', source: action });
+  }
+  return [...new Set(page.expressions)].sort((a, b) => a - b);
+}
+
+test('models with readable expression names react by name, never angry, crying or undressed', async t => {
+  const files = named('cloth off', 'emote-angry', 'emote-shy', 'emote-shy2', 'face-sad', 'face-shock', 'hand-rice', 'mark-flower', 'mark-sweat', 'mark-music', 'bangs', 'undress smile');
+  const page = await petPage(t, { live2d: true, files, definitions: { '': [{ File: 'motion-weapon.motion3.json' }] } });
+  assert.deepEqual(react(page, 'play'), [2, 3], 'petting is shy');
+  assert.deepEqual(react(page, 'poke'), [5, 8], 'poking is startled');
+  assert.deepEqual(react(page, 'feed'), [6]);
+  assert.deepEqual(react(page, 'clean'), [7]);
+  assert.deepEqual(page.motions, [], 'an unrelated motion is not used');
+  const chinese = await petPage(t, { live2d: true, files: named('生气', '吃饭', '害羞', '脱衣服', '惊讶') });
+  assert.deepEqual([react(chinese, 'feed'), react(chinese, 'play'), react(chinese, 'poke')], [[1], [2], [4]]);
+});
+
+test('expressions that match no name and move no part of the face are left alone', async t => {
+  const page = await petPage(t, { live2d: true, files: named('glasses', 'jacket') });
+  for (const action of ['feed', 'clean', 'play', 'poke']) assert.deepEqual(react(page, action), []);
+});
+
+test('motions in an unnamed group are chosen by file name, and waking needs a real nap first', async t => {
+  const definitions = { '': [{ File: 'm/motion-weapon.motion3.json' }, { File: 'm/motion-celebrate.motion3.json' }, { File: 'm/wake cloth off.motion3.json' }] };
+  const page = await petPage(t, { live2d: true, definitions });
+  page.emit({ type: 'state', data: { mood: 80 } });
+  assert.deepEqual(page.motions, [], 'nothing plays on load or without a sleep state');
+  page.emit({ type: 'state', data: { is_sleeping: true } });
+  page.emit({ type: 'state', data: { is_sleeping: false } });
+  assert.deepEqual(page.motions, ['#1']);
+});
+
+test('without head hit areas the parts that follow the head angle count as the head', async t => {
+  const core = fakeCore(), page = await petPage(t, { live2d: true, core });
+  assert.deepEqual(core.parameters.values, [0, 0, 0, 1, 0], 'measuring leaves the pose untouched');
+  await page.click(page.byId('pet-stage'), 100, 60); assert.deepEqual(page.actions, ['play']);
+  await page.click(page.byId('pet-stage'), 100, 200); assert.deepEqual(page.actions, ['play', 'poke']);
+  await page.click(page.byId('pet-stage'), 20, 60); assert.deepEqual(page.actions, ['play', 'poke', 'poke']);
+});
+
+test('long hair that swings along ends the head at the chin', async t => {
+  const longHair = async core => {
+    const page = await petPage(t, { live2d: true, core }), { internalModel } = page.model, bounds = internalModel.getDrawableBounds;
+    internalModel.getDrawableBounds = i => i ? bounds(i) : { x: 50, y: 20, width: 100, height: 300 };
+    return page;
+  };
+  const page = await longHair(fakeCore());
+  await page.click(page.byId('pet-stage'), 100, 115); assert.deepEqual(page.actions, ['play']);
+  await page.click(page.byId('pet-stage'), 100, 200); assert.deepEqual(page.actions, ['play', 'poke']);
+  const core = fakeCore(); core.parameters.ids[4] = 'ParamOther';
+  const faceless = await longHair(core);
+  await faceless.click(faceless.byId('pet-stage'), 100, 200); assert.deepEqual(faceless.actions, ['play'], 'without a known face the chin is not guessed');
+});
+
+test('props of a finished motion fade out when the model has no idle motion', async t => {
+  const core = fakeCore(), page = await petPage(t, { live2d: true, core, definitions: { '': [{ File: 'party.motion3.json' }] } });
+  let clock = 1000; Object.defineProperty(page.w.performance, 'now', { configurable: true, value: () => clock });
+  const { internalModel } = page.model, frame = () => internalModel.emit('afterMotionUpdate');
+  core.parameters.values[2] = 1; frame();
+  assert.equal(core.parameters.values[2], 1, 'a running motion is not disturbed');
+  internalModel.motionManager.emit('motionFinish'); frame();
+  assert.ok(core.parameters.values[2] > 0 && core.parameters.values[2] < 1, 'fades instead of jumping');
+  clock += 600; frame(); assert.equal(core.parameters.values[2], 0);
+  core.parameters.values[2] = 1; frame();
+  assert.equal(core.parameters.values[2], 1, 'later poses are left alone');
+});
+
+test('a missing model file is explained instead of silently showing the cat', async t => {
+  const page = await petPage(t, { modelError: '模型无法载入：找不到这个模型文件，请重新选择。' });
+  assert.match(page.byId('speech-text').textContent, /小猫[^]*找不到这个模型文件/);
 });

@@ -213,7 +213,7 @@ test('interaction buttons show pending state and apply server cooldowns without 
   assert.match(ui.byId('action-status').textContent, /已完成/);
   ui.emit({ type: 'interactions', data: { received_at_ms: now - 4000, cooldowns: { feed: 0 } } });
   assert.equal(feed.disabled, true, 'a late snapshot must not reset a newer cooldown');
-  ui.emit({ type: 'interactions', data: { received_at_ms: now + 1, cooldowns: {} } });
+  ui.emit({ type: 'interactions', data: { received_at_ms: now - 1, cooldowns: {} } });
   assert.equal(feed.disabled, false);
 });
 
@@ -372,4 +372,12 @@ test('action buttons refresh only while a countdown is running', async t => {
   assert.deepEqual(scheduled, [], 'nothing keeps running while idle in the tray');
   ui.emit({ type: 'interactions', data: { cooldowns: { feed: 3 }, received_at_ms: Date.now() + 1 } });
   assert.deepEqual(scheduled, [250]);
+});
+
+test('an unencrypted address on the internet is pointed out, local and https ones are not', async t => {
+  const ui = await screen(t), server = ui.byId('server'), hint = ui.byId('connection-plain-hint');
+  assert.equal(hint.hidden, true);
+  const type = value => { server.value = value; server.dispatchEvent(new ui.w.Event('input', { bubbles: true })); return !hint.hidden; };
+  for (const value of ['203.0.113.7:9898', 'ws://pet.example.com/ws', 'http://[2001:db8::1]:9898', '172.32.0.1:9898']) assert.equal(type(value), true, value);
+  for (const value of ['https://pet.example.com', 'wss://pet.example.com', 'localhost:9898', '192.168.1.8:9898', '10.0.0.2:9898', '172.16.0.1:9898', '100.64.0.9:9898', 'http://[::1]:9898', 'nas:9898', 'nas.local:9898', '']) assert.equal(type(value), false, value);
 });

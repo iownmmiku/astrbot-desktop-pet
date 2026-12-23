@@ -7,6 +7,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { setTimeout: delay } = require('node:timers/promises');
 const { WebSocketServer } = require('ws');
 const { normalizeServer, endpoint, normalizeSettings, sanitizeState, atomicWriteJson, readJson, PetConnection } = require('../src/core');
@@ -113,6 +114,11 @@ test('local settings enforce finite scale and actual booleans', () => {
     { scale: '1' }, { alwaysOnTop: 'false' }, { clickThrough: 1 }, { modelPath: {} }]) {
     assert.throws(() => normalizeSettings(input));
   }
+  // Clients before the rebuild saved the model as a file:// URL.
+  const modelPath = path.join(os.tmpdir(), 'AstrBot 桌宠', '兔兔 100%.model3.json');
+  assert.equal(normalizeSettings({ modelPath: pathToFileURL(modelPath).href }).modelPath, modelPath);
+  assert.equal(normalizeSettings({ modelPath }).modelPath, modelPath);
+  assert.equal(normalizeSettings({ modelPath: 'file://%' }).modelPath, 'file://%', 'an unreadable URL is kept, not lost');
   const settings = normalizeSettings({ server: 'localhost:9898', scale: 0.5, clickThrough: true });
   assert.equal(settings.server, 'http://localhost:9898');
   assert.equal(settings.scale, 0.5);

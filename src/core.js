@@ -4,6 +4,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
+const { fileURLToPath } = require('node:url');
 const { speechAllowed } = require('./speech_queue');
 
 const DEFAULT_SETTINGS = Object.freeze({ server: 'http://127.0.0.1:9898', modelPath: '', scale: 1, alwaysOnTop: true, clickThrough: false, quietMode: false, muteUntil: 0, launchAtLogin: false, startMinimized: false, quietOnFullscreen: true, petX: null, petY: null });
@@ -29,13 +30,19 @@ function endpoint(server, route, websocket = false) {
   return url.toString();
 }
 
+// Clients before the rebuild stored the chosen model as a file:// URL.
+function localModelPath(value) {
+  if (!/^file:/i.test(value)) return value;
+  try { return fileURLToPath(value); } catch { return value; }
+}
+
 function normalizeSettings(input = {}, previous = DEFAULT_SETTINGS) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('设置必须是对象。');
   const result = { ...DEFAULT_SETTINGS, ...previous };
   if ('server' in input) result.server = normalizeServer(input.server);
   if ('modelPath' in input) {
     if (typeof input.modelPath !== 'string' || input.modelPath.length > 4096) throw new Error('模型路径无效。');
-    result.modelPath = input.modelPath;
+    result.modelPath = localModelPath(input.modelPath);
   }
   if ('scale' in input) {
     if (typeof input.scale !== 'number' || !Number.isFinite(input.scale) || input.scale < 0.5 || input.scale > 2) throw new Error('模型缩放须在 0.5–2 倍之间。');
@@ -296,7 +303,7 @@ class PetConnection extends EventEmitter {
     ws.on('unexpected-response', (_request, response) => {
       if (!current()) return;
       if (response.statusCode === 401 || response.statusCode === 403) {
-        denied = true; this.setStatus('auth_error', '令牌不匹配，请在连接设置中修改。');
+        denied = true; this.setStatus('auth_error', '令牌未填写或不匹配。请在 AstrBot 的桌宠插件设置中复制连接令牌，填到连接设置里。');
       }
       response.resume(); ws.terminate();
     });
@@ -350,7 +357,7 @@ class PetConnection extends EventEmitter {
       let data;
       try { data = await response.json(); } catch (error) { if (error.name === 'AbortError') throw error; throw new PetError(`插件返回了无法解析的响应（HTTP ${response.status}）。`, { code: 'invalid_response', status: response.status, request_id: requestId }); }
       if (!response.ok) {
-        if (response.status === 401 || response.status === 403) throw new PetError('令牌不匹配，请检查连接设置。', { code: 'unauthorized', status: response.status, request_id: requestId });
+        if (response.status === 401 || response.status === 403) throw new PetError('令牌未填写或不匹配，请检查连接设置。', { code: 'unauthorized', status: response.status, request_id: requestId });
         const message = validObject(data) && typeof (data.message || data.error) === 'string' ? (data.message || data.error).slice(0, 300) : `HTTP ${response.status}`;
         throw new PetError(message, { code: typeof data?.code === 'string' ? data.code : 'http_error', status: response.status, request_id: data?.request_id || requestId, retry_after_sec: data?.retry_after_sec });
       }

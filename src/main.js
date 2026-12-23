@@ -3,7 +3,7 @@
 const { app, BrowserWindow, Menu, Tray, nativeImage, ipcMain, dialog, protocol, safeStorage, screen, globalShortcut, net, shell, clipboard } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
-const { fileURLToPath, pathToFileURL } = require('node:url');
+const { pathToFileURL } = require('node:url');
 const { DEFAULT_SETTINGS, PetConnection, normalizeSettings, atomicWriteJson, readJson } = require('./core');
 const { petLayout, clampBounds, resizeAtFeet } = require('./geometry');
 const { testConnection } = require('./diagnostics');
@@ -70,7 +70,7 @@ function readModelInfo() {
     if (!manifest.FileReferences || typeof manifest.FileReferences.Moc !== 'string') throw new Error('模型缺少 Cubism 3/4 的 FileReferences.Moc。');
     modelRoot = path.dirname(actual);
     return { url: `petmodel://local/${encodeURIComponent(path.basename(actual))}`, name: path.basename(path.dirname(actual)), path: actual };
-  } catch (error) { modelRoot = null; return { url: '', name: '内置小猫', path: filename, error: `模型无法载入：${error.message}` }; }
+  } catch (error) { modelRoot = null; return { url: '', name: '内置小猫', path: filename, error: `模型无法载入：${error.code === 'ENOENT' ? '找不到这个模型文件，请重新选择。' : error.message}` }; }
 }
 
 function publicSettings() { return { ...settings, layout: { ...currentLayout }, tokenConfigured: Boolean(token || preservedEncryptedToken), tokenUnavailable: Boolean(preservedEncryptedToken), model: modelInfo(), startup: startupController?.status() || { supported: false, enabled: false, message: '正在读取启动设置。' }, fullscreen: { ...(fullscreenMonitor?.status() || { supported: false, active: false }), active: companionMode.fullscreen, ...(!settings.quietOnFullscreen ? { message: '自动全屏安静已关闭。' } : {}) } }; }
